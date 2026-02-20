@@ -32,8 +32,8 @@ def main():
     with engine.connect() as conn:
         df = pd.read_sql(sql, conn)
 
-    print(df.head(20))
-    print("\nTotal:", len(df))  # total de registros
+    print("\nTotal de linhas em osci_digital:", len(df))  # total de registros
+    
     return(df)
 
 if __name__ == "__main__":

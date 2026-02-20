@@ -1,5 +1,6 @@
 import osci_integra as integra
 import osci_digital as digital
+import osci_resume_writer as resume
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import pandas as pd
@@ -122,6 +123,10 @@ df_unico["stem_dt"] = pd.to_datetime(df_unico["stem_dt"], errors="coerce", utc=T
 
 # Remove a lista python e deixa só o JSON
 df_unico = df_unico.drop(columns=["digital_rows"])
+
+# Escrita no banco SQL
+n = resume.write_resume(df_unico)  # usa as configs do próprio arquivo
+print("Linhas gravadas/upsert no banco SQL:", n)
 
 # ----------------------------
 # Reordenar colunas: sub_id, ied_id, stem primeiro
