@@ -108,7 +108,10 @@ def _pack_group(g: pd.DataFrame) -> pd.Series:
         }
     )
 
-agg = dd.groupby("stem", as_index=False).apply(_pack_group).reset_index(drop=True)
+try:
+    agg = dd.groupby("stem", as_index=False).apply(_pack_group, include_groups=False).reset_index(drop=True)
+except TypeError:
+    agg = dd.groupby("stem", as_index=False).apply(_pack_group).reset_index(drop=True)
 
 df_unico = di.merge(agg, on="stem", how="left")
 
@@ -149,7 +152,7 @@ cols_show = [
     "flh_comut_triggered", "flh_comut_first_dt",
     "trip_ind_triggered", "trip_ind_first_dt",
 ]
-print(df_unico[cols_show].head(30).to_string(index=False))
+
 
 # (opcional) salvar
 df_unico.to_csv("osc_unificada_por_stem.csv", index=False, encoding="utf-8")

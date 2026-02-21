@@ -86,9 +86,15 @@ def _to_json_str(v) -> str:
 
 
 def _dt_or_none(x):
-    """Converte Timestamp/str/datetime -> datetime tz-aware em UTC, ou None."""
-    if x is None or (isinstance(x, float) and pd.isna(x)):
+    """Converte Timestamp/str/datetime -> datetime tz-aware em UTC, ou None (inclusive para NaT)."""
+    if x is None:
         return None
+    try:
+        if pd.isna(x):  # pega NaT, NaN, None
+            return None
+    except Exception:
+        pass
+
     ts = pd.to_datetime(x, errors="coerce", utc=True)
     if pd.isna(ts):
         return None
@@ -130,8 +136,8 @@ def write_resume(df_unico: pd.DataFrame, engine: Optional[Engine] = None) -> int
     df["stem_dt"] = pd.to_datetime(df["stem_dt"], errors="coerce", utc=True)
 
     # normaliza tipos
-    df["flh_comut_triggered"] = df["flh_comut_triggered"].fillna(False).astype(bool)
-    df["trip_ind_triggered"] = df["trip_ind_triggered"].fillna(False).astype(bool)
+    df["flh_comut_triggered"] = df["flh_comut_triggered"].astype("boolean").fillna(False).astype(bool)
+    df["trip_ind_triggered"] = df["trip_ind_triggered"].astype("boolean").fillna(False).astype(bool)
 
     # present e digital_rows_json -> json string
     df["present_json"] = df["present"].apply(_to_json_str)
@@ -173,16 +179,22 @@ def write_resume(df_unico: pd.DataFrame, engine: Optional[Engine] = None) -> int
             "sub_id": str(r["sub_id"]),
             "ied_id": str(r["ied_id"]),
             "stem": str(r["stem"]),
-            "stem_dt": r["stem_dt_py"],
+
+            # aqui garante None em vez de NaT/Timestamp
+            "stem_dt": _dt_or_none(r.get("stem_dt")),
+
             "directory": None if pd.isna(r["directory"]) else str(r["directory"]),
             "present": r["present_json"],
+
             "flh_trig": bool(r["flh_comut_triggered"]),
-            "flh_dt": r["flh_dt_py"],
+            "flh_dt": _dt_or_none(r.get("flh_comut_first_dt")),
+
             "trip_trig": bool(r["trip_ind_triggered"]),
-            "trip_dt": r["trip_dt_py"],
+            "trip_dt": _dt_or_none(r.get("trip_ind_first_dt")),
+
             "digital_rows": r["digital_rows_json"],
         })
-
+    
     # executa em chunks (seguro para muitos registros)
     chunk = 2000
     with engine.begin() as conn:
