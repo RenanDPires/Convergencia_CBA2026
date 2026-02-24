@@ -21,7 +21,7 @@ DB_NAME = "Convergencia"
 DB_USER = "postgres"
 DB_PASS = "admin"
 
-SCHEMA = "Osc_Detections"
+SCHEMA = "osc_detections"
 TABLE = "resume"
 
 UTC = ZoneInfo("UTC")
@@ -103,7 +103,7 @@ def _dt_or_none(x):
 
 def write_resume(df_unico: pd.DataFrame, engine: Optional[Engine] = None) -> int:
     """
-    Recebe df_unico e faz UPSERT em "Osc_Detections".resume.
+    Recebe df_unico e faz UPSERT em "osc_detections".resume.
     Retorna quantidade de linhas processadas.
     """
     if df_unico is None or df_unico.empty:
