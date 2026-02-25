@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Tuple, Dict, List
+from typing import Optional, Tuple
 
 import pandas as pd
 import psycopg2
@@ -15,7 +15,7 @@ ROOT = Path(r"C:\Users\renan\OneDrive\Documentos\LabPlan\CBA_2026\SDFC_old")
 # ======= EDITE AQUI: conexão com Postgres =======
 PG_HOST = "localhost"
 PG_PORT = 5432
-PG_DB   = "Convergencia"  
+PG_DB   = "Convergencia"
 PG_USER = "postgres"
 PG_PASS = "admin"
 # ===============================================
@@ -99,6 +99,17 @@ def parse_dt_utc(date_txt: str, time_txt: str) -> datetime:
             pass
     raise ValueError(f"Data/hora inválidas: date={date_txt!r} time={time_txt!r}")
 
+# -------------------------
+# NOVO: inferir sub_id a partir do pmu_name
+# -------------------------
+def infer_sub_id(pmu_name: str) -> Optional[str]:
+    s = str(pmu_name).upper()
+    if "MGEST" in s:
+        return "SE_MGEST"
+    if "RJTRIO" in s:
+        return "SE_RJTRIO"
+    return None
+
 def load_csv_rows(csv_path: Path) -> list[tuple]:
     df = read_csv_smart(csv_path)
 
@@ -127,6 +138,9 @@ def load_csv_rows(csv_path: Path) -> list[tuple]:
         if not pmu_name:
             continue
 
+        # NOVO: sub_id por regra
+        sub_id = infer_sub_id(pmu_name)
+
         start_dt = parse_dt_utc(r[c_date], r[c_ini])
         end_dt0  = parse_dt_utc(r[c_date], r[c_fim])
 
@@ -139,19 +153,24 @@ def load_csv_rows(csv_path: Path) -> list[tuple]:
             source,
             event_type,
             pmu_name,
+            sub_id,     # NOVO
             start_dt,
             end_dt,
             per_txt,
-            Json({}),  # attrs
+            Json({}),   # attrs
         ))
     return rows
 
+# -------------------------
+# UPSERT ajustado com sub_id
+# -------------------------
 UPSERT_SQL = f"""
 INSERT INTO {SCHEMA_TABLE}
-  (source, event_type, pmu_name, start_ts_utc, end_ts_utc, period_text, attrs)
+  (source, event_type, pmu_name, sub_id, start_ts_utc, end_ts_utc, period_text, attrs)
 VALUES %s
 ON CONFLICT (source, event_type, pmu_name, start_ts_utc, end_ts_utc)
 DO UPDATE SET
+  sub_id = EXCLUDED.sub_id,
   period_text = EXCLUDED.period_text,
   attrs = {SCHEMA_TABLE}.attrs || EXCLUDED.attrs
 """

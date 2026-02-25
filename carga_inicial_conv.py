@@ -4,7 +4,7 @@ import json
 import pandas as pd
 import psycopg2
 
-# ======= EDITE AQUI: conexão com Postgres =======
+# ======= Conexão com Postgres =======
 PG_HOST = "localhost"
 PG_PORT = 5432
 PG_DB   = "Convergencia"
@@ -12,8 +12,8 @@ PG_USER = "postgres"
 PG_PASS = "admin"
 # ===============================================
 
-THRESH = pd.Timedelta(seconds=2)
-THRESH_SOLO = pd.Timedelta(seconds=2)
+THRESH = pd.Timedelta(seconds=1)
+THRESH_SOLO = pd.Timedelta(seconds=1)
 
 SCHEMA_TABLE_SDFC = "sdfc_detections.resume"
 SCHEMA_TABLE_OSCI = "osc_detections.resume"
@@ -24,7 +24,7 @@ SDFC_TS_COL = "start_ts_utc"
 OSCI_ID_COL = "id"
 OSCI_TS_COL = "stem_dt"
 
-# Coluna que você citou:
+# Coluna de trigger sobre canal digital (alarm ou trip)
 OSCI_TRIG_COL = "flh_comut_triggered"
 
 
