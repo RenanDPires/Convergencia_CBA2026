@@ -21,6 +21,11 @@ THRESH_SOLO = pd.Timedelta(seconds=1)
 # Janela para "anexar" osci secundárias aos eventos primários
 SECONDARY_PAD = pd.Timedelta(seconds=1)
 
+# Corte temporal para comparar o cenário pré novos arquivos na base.
+# Quando definido, somente OSCI com created_at anterior a este instante entram no processamento.
+OSCI_CREATED_AT_COL = "created_at"
+OSCI_CREATED_AT_BEFORE_UTC = datetime(2026, 3, 15, tzinfo=timezone.utc)
+
 SCHEMA_TABLE_SDFC = "sdfc_detections.resume"
 SCHEMA_TABLE_OSCI = "osc_detections.resume"
 
@@ -43,17 +48,37 @@ def query_df(conn, sql: str, params=None) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=cols)
 
 
-def fetch_markers(conn, schema_table: str, id_col: str, ts_col: str, kind: str) -> pd.DataFrame:
+def build_created_before_clause(column_name: str, created_before: Optional[datetime]) -> Tuple[str, Tuple[Any, ...]]:
+    if created_before is None:
+        return "", ()
+    return f'\n      AND "{column_name}" < %s', (created_before,)
+
+
+def fetch_markers(
+    conn,
+    schema_table: str,
+    id_col: str,
+    ts_col: str,
+    kind: str,
+    created_before_col: Optional[str] = None,
+    created_before: Optional[datetime] = None,
+) -> pd.DataFrame:
     schema, table = schema_table.split(".", 1)
+    created_before_sql = ""
+    params: Tuple[Any, ...] = ()
+    if created_before_col is not None:
+        created_before_sql, params = build_created_before_clause(created_before_col, created_before)
+
     sql = f'''
     SELECT
       "{id_col}"::text AS src_id,
       "{ts_col}" AT TIME ZONE 'UTC' AS ts_utc
     FROM "{schema}"."{table}"
     WHERE "{ts_col}" IS NOT NULL
+      {created_before_sql}
     ORDER BY "{ts_col}";
     '''
-    df = query_df(conn, sql)
+    df = query_df(conn, sql, params)
     df["kind"] = kind
     df["ts_utc"] = pd.to_datetime(df["ts_utc"], utc=True, errors="coerce")
     df = df.dropna(subset=["ts_utc"])
@@ -66,16 +91,18 @@ def fetch_osci_triggered(conn) -> pd.DataFrame:
       - flh_comut_triggered OR trip_ind_triggered
     """
     schema, table = SCHEMA_TABLE_OSCI.split(".", 1)
+    created_before_sql, params = build_created_before_clause(OSCI_CREATED_AT_COL, OSCI_CREATED_AT_BEFORE_UTC)
     sql = f'''
     SELECT
-      "{OSCI_ID_COL}"::text AS src_id,
-      "{OSCI_TS_COL}" AT TIME ZONE 'UTC' AS ts_utc
+        "{OSCI_ID_COL}"::text AS src_id,
+        "{OSCI_TS_COL}" AT TIME ZONE 'UTC' AS ts_utc
     FROM "{schema}"."{table}"
     WHERE "{OSCI_TS_COL}" IS NOT NULL
-      AND (COALESCE("{OSCI_FLH_COL}", false) IS TRUE OR COALESCE("{OSCI_TRIP_COL}", false) IS TRUE)
+        {created_before_sql}
+        AND (COALESCE("{OSCI_FLH_COL}", false) IS TRUE OR COALESCE("{OSCI_TRIP_COL}", false) IS TRUE)
     ORDER BY "{OSCI_TS_COL}";
     '''
-    df = query_df(conn, sql)
+    df = query_df(conn, sql, params)
     df["kind"] = "osci"
     df["ts_utc"] = pd.to_datetime(df["ts_utc"], utc=True, errors="coerce")
     df = df.dropna(subset=["ts_utc"])
@@ -89,17 +116,19 @@ def fetch_osci_secondary(conn) -> pd.DataFrame:
     Elas serão anexadas aos eventos primários quando caírem dentro da janela do evento.
     """
     schema, table = SCHEMA_TABLE_OSCI.split(".", 1)
+    created_before_sql, params = build_created_before_clause(OSCI_CREATED_AT_COL, OSCI_CREATED_AT_BEFORE_UTC)
     sql = f'''
     SELECT
-      "{OSCI_ID_COL}"::text AS src_id,
-      "{OSCI_TS_COL}" AT TIME ZONE 'UTC' AS ts_utc
+        "{OSCI_ID_COL}"::text AS src_id,
+        "{OSCI_TS_COL}" AT TIME ZONE 'UTC' AS ts_utc
     FROM "{schema}"."{table}"
     WHERE "{OSCI_TS_COL}" IS NOT NULL
-      AND COALESCE("{OSCI_FLH_COL}", false) IS FALSE
-      AND COALESCE("{OSCI_TRIP_COL}", false) IS FALSE
+        {created_before_sql}
+        AND COALESCE("{OSCI_FLH_COL}", false) IS FALSE
+        AND COALESCE("{OSCI_TRIP_COL}", false) IS FALSE
     ORDER BY "{OSCI_TS_COL}";
     '''
-    df = query_df(conn, sql)
+    df = query_df(conn, sql, params)
     df["ts_utc"] = pd.to_datetime(df["ts_utc"], utc=True, errors="coerce")
     df = df.dropna(subset=["ts_utc"])
     return df[["src_id", "ts_utc"]]
@@ -339,10 +368,59 @@ def _as_utc(dt: Any) -> Optional[datetime]:
         return None
 
 
+def _sorted_payload_records(items: Any) -> list[dict]:
+    if not isinstance(items, list):
+        return []
+
+    normalized: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        normalized.append({
+            "id": None if item.get("id") is None else str(item.get("id")),
+            "ts": None if item.get("ts") is None else str(item.get("ts")),
+        })
+
+    normalized.sort(key=lambda item: ((item["ts"] or ""), (item["id"] or "")))
+    return normalized
+
+
+def canonicalize_counts(counts: Any) -> dict:
+    if not isinstance(counts, dict):
+        return {}
+    return {str(key): counts[key] for key in sorted(counts.keys(), key=str)}
+
+
+def canonicalize_payload(payload: Any) -> dict:
+    if not isinstance(payload, dict):
+        return {}
+
+    normalized = dict(payload)
+
+    # cluster é identificador efêmero do processamento e não deve dirigir update do evento persistido.
+    normalized.pop("cluster", None)
+
+    for key in ("sdfc", "osci", "osci_secondary"):
+        if key in normalized:
+            normalized[key] = _sorted_payload_records(normalized.get(key))
+
+    if "counts" in normalized:
+        normalized["counts"] = canonicalize_counts(normalized.get("counts"))
+
+    return normalized
+
+
+def canonicalize_event_for_storage(event: dict) -> dict:
+    normalized = dict(event)
+    normalized["counts"] = canonicalize_counts(event.get("counts"))
+    normalized["payload"] = canonicalize_payload(event.get("payload"))
+    return normalized
+
+
 def fetch_existing_events(conn) -> Dict[int, dict]:
-    """Retorna {event_id: {event_time_utc, event_kind, sources(set)}}"""
+    """Retorna {event_id: {event_time_utc, tmin_utc, tmax_utc, event_kind, sources(set)}}"""
     sql = """
-    SELECT event_id, event_time_utc, event_kind, payload
+    SELECT event_id, event_time_utc, tmin_utc, tmax_utc, event_kind, payload
     FROM convergencia.eventos
     ORDER BY event_id;
     """
@@ -359,6 +437,8 @@ def fetch_existing_events(conn) -> Dict[int, dict]:
         srcs = set(_payload_sources(payload))
         out[eid] = {
             "event_time_utc": _as_utc(r["event_time_utc"]),
+            "tmin_utc": _as_utc(r["tmin_utc"]),
+            "tmax_utc": _as_utc(r["tmax_utc"]),
             "event_kind": str(r["event_kind"]) if r["event_kind"] is not None else None,
             "sources": srcs,
         }
@@ -368,12 +448,15 @@ def fetch_existing_events(conn) -> Dict[int, dict]:
 def assign_event_ids_incremental(
     new_events: List[dict],
     existing: Dict[int, dict],
+    temporal_pad: pd.Timedelta = pd.Timedelta(seconds=1),
 ) -> Tuple[List[Tuple[int, dict, bool]], int]:
     """
     Matching por fontes (sdfc/osci IDs):
 
     - Se um evento novo compartilha qualquer source com evento existente => UPDATE (mantém event_id)
-    - Se não compartilha => INSERT com event_id novo (max(event_id)+1)
+        - Se não compartilha, tenta encaixe temporal por sobreposição de janela [tmin,tmax]
+            (com tolerância temporal_pad) => UPDATE (mantém event_id)
+        - Se não encaixar temporalmente => INSERT com event_id novo (max(event_id)+1)
     """
     src_to_eids: Dict[Tuple[str, str], set[int]] = {}
     for eid, info in existing.items():
@@ -403,6 +486,9 @@ def assign_event_ids_incremental(
 
     for e in new_events_sorted:
         new_srcs = set(e.get("sources") or [])
+        e_tmin = _as_utc(e.get("tmin_utc"))
+        e_tmax = _as_utc(e.get("tmax_utc"))
+        e_tcenter = _as_utc(e.get("event_time_utc"))
         cands = set()
         for s in new_srcs:
             cands |= src_to_eids.get(s, set())
@@ -424,6 +510,38 @@ def assign_event_ids_incremental(
             if scored:
                 scored.sort(reverse=True)
                 best_eid = scored[0][-1]
+
+        # Fallback temporal: novo evento sem source em comum pode realimentar
+        # evento existente se houver sobreposição de janela temporal.
+        if best_eid is None and e_tmin is not None and e_tmax is not None:
+            pad_s = float(temporal_pad.total_seconds())
+            temporal_scored = []
+            for eid, info in existing.items():
+                if eid in used_existing:
+                    continue
+
+                x_tmin = info.get("tmin_utc")
+                x_tmax = info.get("tmax_utc")
+                if x_tmin is None or x_tmax is None:
+                    continue
+
+                overlap_s = (min(e_tmax, x_tmax) - max(e_tmin, x_tmin)).total_seconds()
+                if overlap_s < -pad_s:
+                    continue
+
+                # Penaliza mismatch de tipo, mas permite atualização quando temporalmente aderente.
+                kind_bonus = 1 if info.get("event_kind") == e.get("event_kind") else 0
+
+                if e_tcenter is not None and info.get("event_time_utc") is not None:
+                    center_diff = abs((e_tcenter - info["event_time_utc"]).total_seconds())
+                else:
+                    center_diff = 10**18
+
+                temporal_scored.append((kind_bonus, overlap_s, -center_diff, -eid, eid))
+
+            if temporal_scored:
+                temporal_scored.sort(reverse=True)
+                best_eid = temporal_scored[0][-1]
 
         if best_eid is not None:
             used_existing.add(best_eid)
@@ -452,7 +570,8 @@ def upsert_events(conn, assignments: List[Tuple[int, dict, bool]]) -> Tuple[int,
            tmax_utc        = %s,
            span_ms         = %s,
            counts          = %s::jsonb,
-           payload         = %s::jsonb
+                     payload         = %s::jsonb,
+                     updated_at      = now()
      WHERE event_id       = %s
        AND (
             event_time_utc IS DISTINCT FROM %s OR
@@ -468,21 +587,23 @@ def upsert_events(conn, assignments: List[Tuple[int, dict, bool]]) -> Tuple[int,
 
     SQL_INSERT = """
     INSERT INTO convergencia.eventos
-      (event_id, event_time_utc, event_kind, tmin_utc, tmax_utc, span_ms, counts, payload)
+            (event_id, event_time_utc, event_kind, tmin_utc, tmax_utc, span_ms, counts, payload, updated_at)
     VALUES
-      (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb)
+            (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, now())
     RETURNING 1;
     """
 
     with conn.cursor() as cur:
         for eid, e, is_update in assignments:
-            p_event_time = e["event_time_utc"].to_pydatetime()
-            p_tmin = e["tmin_utc"].to_pydatetime()
-            p_tmax = e["tmax_utc"].to_pydatetime()
-            p_kind = e["event_kind"]
-            p_span = e["span_ms"]
-            p_counts = json.dumps(e["counts"])
-            p_payload = json.dumps(e["payload"])
+            normalized_event = canonicalize_event_for_storage(e)
+
+            p_event_time = normalized_event["event_time_utc"].to_pydatetime()
+            p_tmin = normalized_event["tmin_utc"].to_pydatetime()
+            p_tmax = normalized_event["tmax_utc"].to_pydatetime()
+            p_kind = normalized_event["event_kind"]
+            p_span = normalized_event["span_ms"]
+            p_counts = json.dumps(normalized_event["counts"], sort_keys=True)
+            p_payload = json.dumps(normalized_event["payload"], sort_keys=True)
 
             if is_update:
                 cur.execute(
@@ -511,8 +632,19 @@ def main():
     )
     conn.autocommit = False
     try:
+        if OSCI_CREATED_AT_BEFORE_UTC is not None:
+            print(f"Filtro OSCI ativo: {OSCI_CREATED_AT_COL} < {OSCI_CREATED_AT_BEFORE_UTC.isoformat()}")
+
         df_sdfc = fetch_markers(conn, SCHEMA_TABLE_SDFC, SDFC_ID_COL, SDFC_TS_COL, "sdfc")
-        df_osci_all = fetch_markers(conn, SCHEMA_TABLE_OSCI, OSCI_ID_COL, OSCI_TS_COL, "osci")
+        df_osci_all = fetch_markers(
+            conn,
+            SCHEMA_TABLE_OSCI,
+            OSCI_ID_COL,
+            OSCI_TS_COL,
+            "osci",
+            created_before_col=OSCI_CREATED_AT_COL,
+            created_before=OSCI_CREATED_AT_BEFORE_UTC,
+        )
 
         # OSCI primárias (trig) e secundárias (sem trig)
         df_osci_trig = fetch_osci_triggered(conn)

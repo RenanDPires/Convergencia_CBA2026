@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS "Osc_Detections".resume (
 
   created_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE convergencia.eventos
+ADD updated_at timestamptz; -- Adição de coluna para controle de atualização
 
 -- garante 1 linha por oscilografia (chave natural)
 DO $$
