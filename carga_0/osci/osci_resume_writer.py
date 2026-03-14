@@ -24,7 +24,7 @@ DB_PASS = "admin"
 SCHEMA = "osc_detections"
 TABLE = "resume"
 
-UTC = ZoneInfo("UTC")
+UTC = ZoneInfo("America/Sao_Paulo")
 _STEM_TS_RE = re.compile(r"-(\d{8})-(\d{6,9})-OSC", re.IGNORECASE)
 
 
@@ -103,15 +103,16 @@ def _dt_or_none(x):
 
 def write_resume(df_unico: pd.DataFrame, engine: Optional[Engine] = None) -> int:
     """
-    Recebe df_unico e faz UPSERT em "osc_detections".resume.
-    Retorna quantidade de linhas processadas.
+    INSERT-only:
+      - Se já existe (sub_id, ied_id, stem): DO NOTHING
+      - Se não existe: INSERT
+    Retorna quantidade realmente inserida.
     """
     if df_unico is None or df_unico.empty:
         return 0
 
     df = df_unico.copy()
 
-    # -------- Validações de colunas esperadas --------
     required = [
         "sub_id", "ied_id", "stem",
         "directory", "present",
@@ -119,7 +120,6 @@ def write_resume(df_unico: pd.DataFrame, engine: Optional[Engine] = None) -> int
         "trip_ind_triggered", "trip_ind_first_dt",
     ]
 
-    # digital_rows_json é preferível; se não existir mas houver digital_rows, cria
     if "digital_rows_json" not in df.columns:
         if "digital_rows" in df.columns:
             df["digital_rows_json"] = df["digital_rows"].apply(_to_json_str)
@@ -130,25 +130,16 @@ def write_resume(df_unico: pd.DataFrame, engine: Optional[Engine] = None) -> int
     if missing:
         raise ValueError(f"df_unico faltando colunas: {missing}. Colunas atuais: {list(df.columns)}")
 
-    # stem_dt: se não existir, calcula; se existir, normaliza
     if "stem_dt" not in df.columns:
         df["stem_dt"] = df["stem"].apply(stem_to_utc_dt)
     df["stem_dt"] = pd.to_datetime(df["stem_dt"], errors="coerce", utc=True)
 
-    # normaliza tipos
     df["flh_comut_triggered"] = df["flh_comut_triggered"].astype("boolean").fillna(False).astype(bool)
     df["trip_ind_triggered"] = df["trip_ind_triggered"].astype("boolean").fillna(False).astype(bool)
 
-    # present e digital_rows_json -> json string
     df["present_json"] = df["present"].apply(_to_json_str)
     df["digital_rows_json"] = df["digital_rows_json"].apply(_to_json_str)
 
-    # datetimes -> python datetime / None
-    df["stem_dt_py"] = df["stem_dt"].apply(_dt_or_none)
-    df["flh_dt_py"] = df["flh_comut_first_dt"].apply(_dt_or_none)
-    df["trip_dt_py"] = df["trip_ind_first_dt"].apply(_dt_or_none)
-
-    # -------- Persistência (UPSERT) --------
     engine = engine or get_pg_engine()
 
     sql = text(f"""
@@ -162,15 +153,7 @@ def write_resume(df_unico: pd.DataFrame, engine: Optional[Engine] = None) -> int
            :flh_trig, :flh_dt,
            :trip_trig, :trip_dt,
            CAST(:digital_rows AS jsonb))
-        ON CONFLICT (sub_id, ied_id, stem) DO UPDATE SET
-          stem_dt = EXCLUDED.stem_dt,
-          directory = EXCLUDED.directory,
-          present = EXCLUDED.present,
-          flh_comut_triggered = EXCLUDED.flh_comut_triggered,
-          flh_comut_first_dt  = EXCLUDED.flh_comut_first_dt,
-          trip_ind_triggered  = EXCLUDED.trip_ind_triggered,
-          trip_ind_first_dt   = EXCLUDED.trip_ind_first_dt,
-          digital_rows = EXCLUDED.digital_rows
+        ON CONFLICT (sub_id, ied_id, stem) DO NOTHING
     """)
 
     rows = []
@@ -179,26 +162,22 @@ def write_resume(df_unico: pd.DataFrame, engine: Optional[Engine] = None) -> int
             "sub_id": str(r["sub_id"]),
             "ied_id": str(r["ied_id"]),
             "stem": str(r["stem"]),
-
-            # aqui garante None em vez de NaT/Timestamp
             "stem_dt": _dt_or_none(r.get("stem_dt")),
-
             "directory": None if pd.isna(r["directory"]) else str(r["directory"]),
             "present": r["present_json"],
-
             "flh_trig": bool(r["flh_comut_triggered"]),
             "flh_dt": _dt_or_none(r.get("flh_comut_first_dt")),
-
             "trip_trig": bool(r["trip_ind_triggered"]),
             "trip_dt": _dt_or_none(r.get("trip_ind_first_dt")),
-
             "digital_rows": r["digital_rows_json"],
         })
-    
-    # executa em chunks (seguro para muitos registros)
+
+    inserted = 0
     chunk = 2000
     with engine.begin() as conn:
         for i in range(0, len(rows), chunk):
-            conn.execute(sql, rows[i:i+chunk])
+            res = conn.execute(sql, rows[i:i + chunk])
+            # rowcount = quantas linhas foram realmente inseridas
+            inserted += (res.rowcount or 0)
 
-    return len(rows)
+    return inserted

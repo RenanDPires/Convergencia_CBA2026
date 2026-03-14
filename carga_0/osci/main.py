@@ -15,7 +15,7 @@ di = df_integra.copy()
 dd = df_digital.copy()
 
 # dt do stem
-UTC = ZoneInfo("UTC")
+UTC = ZoneInfo("America/Sao_Paulo")  # ajustar se quiser outra timezone
 _STEM_TS_RE = re.compile(r"-(\d{8})-(\d{6,9})-OSC", re.IGNORECASE)
 
 def stem_to_utc_dt(stem: str):

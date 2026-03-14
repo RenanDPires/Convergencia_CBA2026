@@ -236,7 +236,7 @@ def main():
 
         # 6) Limpa somente eventos (primeira carga)
         with conn.cursor() as cur:
-            cur.execute("TRUNCATE TABLE convergencia.event_query, convergencia.eventos;")
+            cur.execute("TRUNCATE TABLE convergencia.eventos, convergencia.eventos_consulta_openplot;")
 
         # 7) Insere sequencial por ordem de tempo (sem event_source)
         with conn.cursor() as cur:
